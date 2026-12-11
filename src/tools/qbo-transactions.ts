@@ -4,7 +4,7 @@ import { QboClient, QboError } from "../qbo-client.js";
 import { FILE_SOURCE, FILE_SOURCE_DOC, resolveFileSource } from "../file-source.js";
 import { IdempotencyStore, withIdempotency } from "../idempotency.js";
 import type { GmailClient } from "../gmail-client.js";
-import { mergeLinePatches, type LineFieldPatch, type QboLine } from "../class-lines.js";
+import { diffPaths, mergeLinePatches, type LineFieldPatch, type QboLine } from "../class-lines.js";
 import { runTool, ToolFailure } from "../tool-logging.js";
 import { buildAttachmentPreview, MAX_PREVIEW_BYTES, type AttachableLike } from "../attachment-preview.js";
 import {
@@ -19,6 +19,40 @@ import { QBO_RECORDS, QBO_RECORD_KINDS } from "../qbo-records.js";
 
 const CLASS_ID_DESC =
   "Optional Class id (the season tag, from qbo_list_classes) for this line. This company tracks one class per LINE, so it goes here rather than on the transaction.";
+
+/**
+ * A transaction date, declared once for every tool that takes one, and
+ * checked against the calendar here (2026-02-30 is refused) so a bad date is
+ * a schema error naming the field rather than whatever QBO makes of it.
+ */
+export const txnDateSchema = (desc: string) =>
+  z
+    .string()
+    .regex(/^\d{4}-\d{2}-\d{2}$/, "txnDate must be YYYY-MM-DD")
+    .refine((d) => {
+      const t = Date.parse(`${d}T00:00:00Z`);
+      return !Number.isNaN(t) && new Date(t).toISOString().slice(0, 10) === d;
+    }, {
+      message: "txnDate is not a real calendar date",
+    })
+    .optional()
+    .describe(desc);
+
+const CREATE_TXN_DATE_DESC = "Transaction date YYYY-MM-DD (default: today in QBO)";
+const UPDATE_TXN_DATE_DESC =
+  "Move the transaction to this date, YYYY-MM-DD — e.g. a bank-feed credit QuickBooks dated with the original payment's date. Omit to keep the current date. Given alone, the date is the only thing that changes.";
+
+/**
+ * What an update actually changed, read off QBO's own answer rather than
+ * assumed from what was sent: every path where the record QBO returned
+ * differs from the one fetched before the write, minus the bookkeeping QBO
+ * moves on every write. A date-only update should read `["TxnDate"]`.
+ */
+export function changedPaths(before: unknown, after: unknown): string[] {
+  return diffPaths(before, after).filter(
+    (p) => !/^(SyncToken|MetaData)(\.|$)/.test(p),
+  );
+}
 
 /**
  * Explains what a full line replace costs, so the tools can say it out loud
@@ -220,13 +254,14 @@ export function registerQboTransactionTools(
   server.registerTool(
     "qbo_update_purchase",
     {
-      description: `Update a purchase transaction — categorize it by setting the expense account, vendor, class and/or memo. Sparse update: only the fields you pass are changed. The current PaymentType and AccountRef are fetched and carried over automatically (QBO rejects a sparse Purchase update without them), and SyncToken is auto-filled from the current version if omitted. Pass each line's lineId to edit that line in place, preserving every field you don't name. ${REPLACE_WARNING}`,
+      description: `Update a purchase transaction — categorize it by setting the expense account, vendor, class and/or memo, or move it to another date (txnDate). Sparse update: only the fields you pass are changed. The current PaymentType and AccountRef are fetched and carried over automatically (QBO rejects a sparse Purchase update without them), and SyncToken is auto-filled from the current version if omitted. Pass each line's lineId to edit that line in place, preserving every field you don't name. The result's \`changed\` lists every field QBO's saved record differs on from the one read before the write. ${REPLACE_WARNING}`,
       inputSchema: z.object({
       id: z.string().describe("Purchase ID"),
       syncToken: z
         .string()
         .optional()
         .describe("SyncToken for optimistic locking. Omit to use the current version's token automatically."),
+      txnDate: txnDateSchema(UPDATE_TXN_DATE_DESC),
       vendorId: z.string().optional().describe("Set/change the vendor (EntityRef value)"),
       memo: z.string().optional().describe("Private memo/note"),
       lines: z
@@ -261,7 +296,7 @@ export function registerQboTransactionTools(
       runTool(
         "qbo_update_purchase",
         args,
-        async ({ id, syncToken, vendorId, memo, lines, replaceAllLines }) => {
+        async ({ id, syncToken, txnDate, vendorId, memo, lines, replaceAllLines }) => {
         // QBO rejects a sparse Purchase update without PaymentType and AccountRef
         // (ValidationFault), so fetch the current transaction and carry them over.
         const current = (await client.getPurchase(id)) as {
@@ -278,6 +313,7 @@ export function registerQboTransactionTools(
           AccountRef: existing.AccountRef,
         };
 
+        if (txnDate) update.TxnDate = txnDate;
         if (vendorId) update.EntityRef = { type: "Vendor", value: vendorId };
         if (memo) update.PrivateNote = memo;
           if (lines) {
@@ -286,7 +322,8 @@ export function registerQboTransactionTools(
             update.Line = built.lines;
           }
 
-          return client.updatePurchase(update);
+          const result = (await client.updatePurchase(update)) as { Purchase?: unknown };
+          return { ...result, changed: changedPaths(existing, result.Purchase) };
         },
       ),
   );
@@ -302,7 +339,7 @@ export function registerQboTransactionTools(
       accountId: z
         .string()
         .describe("Bank/CC account the money came out of (AccountRef value, e.g. 14 for Chase)"),
-      txnDate: z.string().optional().describe("Transaction date YYYY-MM-DD (default: today in QBO)"),
+      txnDate: txnDateSchema(CREATE_TXN_DATE_DESC),
       vendorId: z.string().optional().describe("Payee vendor ID (EntityRef value)"),
       docNumber: z.string().optional().describe("Document/check number"),
       memo: z.string().optional().describe("Private note/memo"),
@@ -438,7 +475,7 @@ export function registerQboTransactionTools(
       depositToAccountId: z
         .string()
         .describe("Bank account the funds land in (DepositToAccountRef value, e.g. 14 for Chase)"),
-      txnDate: z.string().optional().describe("Transaction date YYYY-MM-DD (default: today in QBO)"),
+      txnDate: txnDateSchema(CREATE_TXN_DATE_DESC),
       memo: z.string().optional().describe("Private note/memo"),
       lines: z.array(depositLineSchema).min(1).describe("Deposit lines — at least one required"),
       idempotencyKey: z.string().optional().describe(IDEMPOTENCY_KEY_DESC),
@@ -463,7 +500,7 @@ export function registerQboTransactionTools(
             depositToAccountId: z
               .string()
               .describe("Bank account the funds land in (DepositToAccountRef value)"),
-            txnDate: z.string().optional().describe("Transaction date YYYY-MM-DD"),
+            txnDate: txnDateSchema(CREATE_TXN_DATE_DESC),
             memo: z.string().optional().describe("Private note/memo"),
             lines: z.array(depositLineSchema).min(1).describe("Deposit lines"),
             idempotencyKey: z.string().optional().describe(IDEMPOTENCY_KEY_DESC),
@@ -504,7 +541,7 @@ export function registerQboTransactionTools(
   server.registerTool(
     "qbo_update_deposit",
     {
-      description: `Update a deposit transaction — recategorize a line's income account, attributed entity and/or class, or change the memo. Parity with qbo_update_purchase. Sparse update: only the fields you pass are changed. The current DepositToAccountRef is fetched and carried over automatically (QBO requires it even in sparse updates), and SyncToken is auto-filled from the current version if omitted. Pass each line's lineId to edit that line in place, preserving every field you don't name. ${REPLACE_WARNING}`,
+      description: `Update a deposit transaction — recategorize a line's income account, attributed entity and/or class, change the memo, or move it to another date (txnDate). Parity with qbo_update_purchase. Sparse update: only the fields you pass are changed. The current DepositToAccountRef is fetched and carried over automatically (QBO requires it even in sparse updates), and SyncToken is auto-filled from the current version if omitted. Pass each line's lineId to edit that line in place, preserving every field you don't name. The result's \`changed\` lists every field QBO's saved record differs on from the one read before the write. ${REPLACE_WARNING}`,
       inputSchema: z.object({
       id: z.string().describe("Deposit ID"),
       syncToken: z
@@ -515,6 +552,7 @@ export function registerQboTransactionTools(
         .string()
         .optional()
         .describe("Bank account the deposit lands in (DepositToAccountRef value). Omit to keep the current account (fetched automatically)."),
+      txnDate: txnDateSchema(UPDATE_TXN_DATE_DESC),
       memo: z.string().optional().describe("Private note/memo"),
       lines: z
         .array(
@@ -553,7 +591,7 @@ export function registerQboTransactionTools(
       runTool(
         "qbo_update_deposit",
         args,
-        async ({ id, syncToken, depositToAccountId, memo, lines, replaceAllLines }) => {
+        async ({ id, syncToken, depositToAccountId, txnDate, memo, lines, replaceAllLines }) => {
         // QBO rejects a sparse Deposit update without DepositToAccountRef
         // (ValidationFault 2020) — fetch the current txn and carry it over.
         const current = (await client.getDeposit(id)) as {
@@ -570,6 +608,7 @@ export function registerQboTransactionTools(
             ? { value: depositToAccountId }
             : existing.DepositToAccountRef,
         };
+        if (txnDate) update.TxnDate = txnDate;
         if (memo) update.PrivateNote = memo;
           if (lines) {
             const built = buildDepositLineUpdate(existing.Line ?? [], lines, replaceAllLines ?? false);
@@ -577,7 +616,8 @@ export function registerQboTransactionTools(
             update.Line = built.lines;
           }
 
-          return client.updateDeposit(update);
+          const result = (await client.updateDeposit(update)) as { Deposit?: unknown };
+          return { ...result, changed: changedPaths(existing, result.Deposit) };
         },
       ),
   );
@@ -627,7 +667,7 @@ export function registerQboTransactionTools(
       fromAccountId: z.string().describe("Source account ID (FromAccountRef value)"),
       toAccountId: z.string().describe("Destination account ID (ToAccountRef value)"),
       amount: z.number().describe("Transfer amount (positive)"),
-      txnDate: z.string().optional().describe("Transaction date YYYY-MM-DD (default: today in QBO)"),
+      txnDate: txnDateSchema(CREATE_TXN_DATE_DESC),
       memo: z.string().optional().describe("Private note/memo"),
       idempotencyKey: z.string().optional().describe(IDEMPOTENCY_KEY_DESC),
     }),
@@ -653,7 +693,7 @@ export function registerQboTransactionTools(
     {
       description: "Create a journal entry — debit and credit lines that must balance (total debits = total credits). Used for adjustments like moving fall pre-collections into 2510 Deferred Registration Fees and recognizing them when the season starts. Each line specifies a posting type (Debit or Credit), an account, and optionally an attributed entity.",
       inputSchema: z.object({
-      txnDate: z.string().optional().describe("Transaction date YYYY-MM-DD (default: today in QBO)"),
+      txnDate: txnDateSchema(CREATE_TXN_DATE_DESC),
       memo: z.string().optional().describe("Private note/memo"),
       lines: z
         .array(
